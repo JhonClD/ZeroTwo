@@ -2,7 +2,7 @@
 
 Bot de Telegram para descargar, procesar y enviar videos, además de consultar información de anime. El proyecto utiliza [Pyrogram](https://docs.pyrogram.org/) y herramientas del sistema como FFmpeg, Megatools y aria2.
 
-[![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Pyrogram](https://img.shields.io/badge/Pyrogram-2.x-2CA5E0)](https://docs.pyrogram.org/)
 [![Licencia](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 
@@ -10,17 +10,24 @@ Bot de Telegram para descargar, procesar y enviar videos, además de consultar i
 
 - [Características](#características)
 - [Requisitos](#requisitos)
+- [Guía detallada de Termux](INSTALACION_TERMUX.md)
+- [Guía de instalación en hosting Linux](INSTALACION_HOSTING.md)
 - [Instalación rápida en Termux](#instalación-rápida-en-termux-android)
 - [Instalación manual en Termux](#instalación-manual-en-termux)
 - [Instalación en PC](#instalación-en-pc)
-- [Instalación en hosting Linux](INSTALACION_HOSTING.md)
 - [Configuración del token](#configuración-del-token)
+- [API de anime y MyAnimeList](#api-de-anime-y-myanimelist)
 - [Ejecución y actualización](#ejecución-y-actualización)
 - [Google Drive](#google-drive-opcional)
+- [Comandos migrados desde anime-dl](#comandos-migrados-desde-anime-dl)
 - [Comandos](#comandos-disponibles)
 - [Solución de problemas](#solución-de-problemas)
+- [Estructura del proyecto](#estructura-del-proyecto)
 - [Seguridad](#seguridad)
+- [Validación del código](#validación-del-código)
 - [Contribuir](#contribuir)
+- [Licencia](#licencia)
+- [Autor](#autor)
 
 ## Características
 
@@ -470,21 +477,37 @@ Confirma que `aria2c` está instalado. El bot lo utiliza cuando el servidor y el
 
 ```text
 ZeroTwo/
-├── main.py                 # Punto de entrada del bot
-├── requirements.txt        # Dependencias Python
-├── install_termux.sh       # Instalador automático para Termux
-├── handlers/               # Manejadores de comandos
-├── downloaders/            # Descargadores e integración con Drive
-├── utils/                  # Procesamiento y utilidades
-├── README.md               # Documentación
-└── LICENSE                 # Licencia MIT
+├── main.py                   # Punto de entrada y registro de handlers
+├── handlers/                 # Comandos y flujos de Telegram
+├── downloaders/              # Integraciones de descarga y Drive
+├── utils/                    # Cola, fuentes de anime y procesamiento
+├── requirements.txt          # Dependencias principales
+├── requirements-google.txt   # Dependencias opcionales para subida a Drive
+├── install_termux.sh         # Instalador para Termux
+├── INSTALACION_TERMUX.md     # Guía detallada para Android/Termux
+├── INSTALACION_HOSTING.md    # Guía para VPS y hosting Linux
+├── verify_handlers.py        # Verificación estática de handlers
+├── .gitignore                # Exclusiones de archivos locales y secretos
+└── LICENSE                   # Licencia MIT
 ```
 
 ## Seguridad
 
-El token se guarda fuera del repositorio, en `~/.telegram_bot_token`. Las credenciales OAuth de Google Drive (`downloaders/drive_credentials.json` y `downloaders/drive_token.json`) están excluidas de Git y nunca deben compartirse. Tampoco se deben publicar archivos `.session`, registros ni enlaces privados.
+El token del bot se guarda fuera del repositorio, en `~/.telegram_bot_token`. Las credenciales OAuth de Google Drive (`downloaders/drive_credentials.json` y `downloaders/drive_token.json`) están excluidas de Git y nunca deben compartirse. Tampoco publiques archivos `.session`, registros ni enlaces privados.
 
-Los archivos de trabajo se guardan en `telegram_bot_files/` y `telegram_downloads/`; los registros se escriben en `bot.log`. Estos archivos están excluidos del control de versiones mediante `.gitignore`.
+**Importante:** `main.py` contiene actualmente valores de `API_ID` y `API_HASH` escritos directamente en el código. Al ser un repositorio público, son visibles; si vas a desplegar tu propia instancia, configura credenciales propias de forma segura y evita subirlas al repositorio. Revisa con Telegram si debes regenerar valores que te pertenezcan.
+
+Los archivos de trabajo se guardan en `telegram_bot_files/` y `telegram_downloads/`; los registros se escriben en `bot.log`. Esos directorios y archivos están excluidos del control de versiones mediante `.gitignore`.
+
+## Validación del código
+
+Antes de enviar cambios, puedes comprobar que los handlers importados y registrados en `main.py` existan y reciban los argumentos requeridos:
+
+```bash
+python verify_handlers.py
+```
+
+El verificador analiza la estructura estática de los archivos; no inicia el bot ni prueba conexiones con Telegram o servicios externos.
 
 ## Contribuir
 
