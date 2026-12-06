@@ -526,10 +526,10 @@ Este proyecto se distribuye bajo la [Licencia MIT](LICENSE).
 
 ## Autor
 
-**MINORURAKUEN**
+**JhonClD**
 
-- GitHub: [@MINORURAKUEN](https://github.com/MINORURAKUEN)
-- Telegram: [@MINORURAKUEN](https://t.me/MINORURAKUEN)
+- GitHub: [@JhonClD](https://github.com/JhonClD)
+- Telegram: [@JhonClD](https://t.me/JhonClD)
 
 ## Referencias
 
