@@ -13,6 +13,7 @@ from pyrogram.types import Message
 from downloaders.drive_downloader import (
     DriveDownloader,
     DriveUploader,
+    RcloneUploader,
     format_preview_timestamp,
     take_video_screenshots,
 )
@@ -30,8 +31,9 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
     """Registra los handlers de Google Drive y sincronización local.
 
     Si ``sync_dir`` está definido, /drive_sync guarda allí el siguiente archivo
-    sin usar la API de Google Drive. El modo /gdrive_upload conserva la subida
-    directa mediante OAuth.
+    sin usar la API de Google Drive. /gdrive_upload sube con rclone cuando está
+    disponible (remoto RCLONE_REMOTE, carpeta RCLONE_UPLOAD_DIR) y usa la API
+    OAuth como fallback o cuando se pasa un ID de carpeta de Drive.
     """
 
     # ── Descarga desde Drive ──────────────────────────────────────────────────
@@ -192,13 +194,20 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
         file_path.unlink(missing_ok=True)
         logger.info("🗑️ Archivo temporal eliminado")
 
-    # ── Subida directa a Drive mediante API ───────────────────────────────────
+    # ── Subida a Drive: rclone principal, API como fallback ───────────────────
     @app.on_message(filters.command(['gdrive_upload', 'drive_upload', 'updrive']))
     async def gdrive_upload_start(client, message: Message):
-        """Activa el modo de subida a Drive. El siguiente archivo enviado se subirá."""
+        """Activa el modo de subida a Drive. El siguiente archivo enviado se subirá.
+
+        Sin argumento: rclone a RCLONE_UPLOAD_DIR si está disponible; si no,
+        API a la carpeta por defecto. Con un nombre corto: subcarpeta dentro
+        de RCLONE_UPLOAD_DIR (rclone). Con un ID largo de carpeta: API.
+        """
         user_id = message.from_user.id
         args    = message.text.split(maxsplit=1)
-        folder_id = args[1].strip() if len(args) > 1 else default_folder_id
+        explicit = args[1].strip() if len(args) > 1 else None
+        rclone_ready = await RcloneUploader.is_available()
+        folder_id = explicit if explicit else (None if rclone_ready else default_folder_id)
 
         user_states[user_id] = {
             'action': 'gdrive_upload',
@@ -206,10 +215,20 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
             'folder_id': folder_id,
         }
 
-        folder_info = f"\n📁 Carpeta destino: <code>{escape(folder_id)}</code>" if folder_id else "\n📁 Carpeta destino: Mi unidad"
+        if explicit and len(explicit) >= 25 and ' ' not in explicit and '/' not in explicit:
+            folder_info = f"\n📁 Carpeta destino (API): <code>{escape(explicit)}</code>"
+        elif rclone_ready:
+            destino = RcloneUploader.remote_path('', explicit).rstrip('/')
+            folder_info = f"\n📁 Destino (rclone): <code>{escape(destino)}/</code>"
+        elif folder_id:
+            folder_info = f"\n📁 Carpeta destino (API): <code>{escape(folder_id)}</code>"
+        else:
+            folder_info = "\n📁 Carpeta destino: Mi unidad"
         await message.reply_text(
             f"☁️ <b>Modo Subida a Drive</b>{folder_info}\n\n"
-            "Envíame un documento, foto, video o audio para subirlo a Google Drive.",
+            "Envíame un documento, foto, video o audio para subirlo a Google Drive.\n"
+            "Uso: <code>/gdrive_upload</code> · <code>/gdrive_upload subcarpeta</code> · "
+            "<code>/gdrive_upload ID_DE_CARPETA</code>",
             parse_mode=enums.ParseMode.HTML
         )
 
@@ -328,16 +347,20 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
             if success:
                 link = info.get('webViewLink') or (
                     f"https://drive.google.com/file/d/{info['id']}/view"
-                    if info.get('id') else 'Enlace no disponible'
+                    if info.get('id') else None
+                )
+                destino = (
+                    f"🔗 {escape(link, quote=True)}" if link
+                    else f"📁 Ruta en Drive: <code>{escape(info.get('remote_path', 'Mi unidad'))}</code>"
                 )
                 await status_msg.edit_text(
                     f"✅ <b>Subido a Google Drive</b>\n"
                     f"📄 <code>{escape(info.get('name', file_path.name))}</code>\n"
                     f"📦 {format_bytes(file_path.stat().st_size)}\n"
-                    f"🔗 {escape(link, quote=True)}",
+                    f"{destino}",
                     parse_mode=enums.ParseMode.HTML
                 )
-                logger.info(f"✅ Subida completa: {link}")
+                logger.info(f"✅ Subida completa: {link or info.get('remote_path')}")
             else:
                 await status_msg.edit_text(
                     f"❌ <b>Error subiendo a Drive</b>\n{escape(str(error))}",

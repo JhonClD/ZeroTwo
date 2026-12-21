@@ -5,6 +5,7 @@ Downloaders - Módulos para descargar de diferentes servicios
 from .drive_downloader import (
     DriveDownloader,
     DriveUploader,
+    RcloneUploader,
     format_preview_timestamp,
     take_video_screenshots,
 )
@@ -17,6 +18,7 @@ from .yourupload_downloader import YourUploadDownloader
 __all__ = [
     'DriveDownloader',
     'DriveUploader',
+    'RcloneUploader',
     'GoFileDownloadError',
     'GoFileDownloader',
     'MEGADownloader',

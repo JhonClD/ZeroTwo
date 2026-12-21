@@ -9,14 +9,17 @@ import mimetypes
 import os
 import random
 import re
+import shutil
 import subprocess
+import time
+from collections import deque
 from email.message import Message as EmailMessage
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from utils.transfer_status import TransferProgress, format_file_info, render_transfer_status
+from utils.transfer_status import TransferProgress, format_file_info, parse_bytes, render_transfer_status
 
 logger = logging.getLogger(__name__)
 DRIVE_DOWNLOAD_URL = 'https://drive.google.com/uc'
@@ -593,8 +596,231 @@ class DriveDownloader:
             return False, None, str(e)
 
 
+# ── Subida con rclone (backend principal) ─────────────────────────────────────
+# Configuración por entorno:
+#   RCLONE_BIN        binario de rclone            (default: "rclone")
+#   RCLONE_REMOTE     nombre del remoto            (default: "drive")
+#   RCLONE_UPLOAD_DIR carpeta destino en el remoto (default: "RikkaUploads")
+#   RCLONE_CONFIG     ruta de rclone.conf (la lee el propio rclone)
+# Si rclone no está instalado o el remoto no existe, se usa la API de Google.
+
+_RCLONE_STATS_RE = re.compile(
+    r'(?P<done>[\d.]+\s*[KMGTPE]?i?B)\s*/\s*(?P<total>[\d.]+\s*[KMGTPE]?i?B)'
+    r'\s*,\s*(?P<pct>\d+(?:\.\d+)?)%'
+    r'(?:\s*,\s*(?P<speed>[\d.]+\s*[KMGTPE]?i?B)/s)?',
+    re.IGNORECASE,
+)
+_DRIVE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{25,}$')
+
+
+def _rclone_bin() -> str:
+    return (os.getenv('RCLONE_BIN') or 'rclone').strip() or 'rclone'
+
+
+def _rclone_remote() -> str:
+    return (os.getenv('RCLONE_REMOTE') or 'drive').strip().rstrip(':') or 'drive'
+
+
+def _rclone_upload_dir() -> str:
+    return (os.getenv('RCLONE_UPLOAD_DIR') or 'RikkaUploads').strip().strip('/')
+
+
+def parse_rclone_progress(line: str) -> dict | None:
+    """Parsea una línea de stats de rclone (--stats-one-line -v).
+
+    Ejemplos aceptados:
+      "INFO  :     5.996 MiB / 28.610 MiB, 21%, 5.996 MiB/s, ETA 3s"
+      "Transferred: 1.234 GiB / 5.678 GiB, 21%, 10 MiB/s, ETA 7m"
+    Devuelve {'current': bytes, 'total': bytes, 'percent': float,
+    'speed': bytes/s o None} o None si la línea no es de progreso.
+    """
+    match = _RCLONE_STATS_RE.search(line or '')
+    if not match:
+        return None
+    current = parse_bytes(match.group('done'))
+    total = parse_bytes(match.group('total'))
+    if current is None or total is None:
+        return None
+    speed = parse_bytes(match.group('speed')) if match.group('speed') else None
+    return {
+        'current': current,
+        'total': total,
+        'percent': float(match.group('pct')),
+        'speed': speed,
+    }
+
+
+def _safe_remote_part(part: str) -> str:
+    """Limpia un componente de ruta remota (sin .., sin barras ni controles)."""
+    cleaned = re.sub(r'[\\/\x00-\x1f]', '_', str(part or ''))
+    cleaned = re.sub(r'\.{2,}', '_', cleaned).strip(' .')
+    return cleaned
+
+
+class RcloneUploader:
+    """Sube archivos con rclone (sin bloquear el event loop)."""
+
+    _availability_cache: dict[tuple[str, str, str], bool] = {}
+
+    @classmethod
+    async def is_available(cls) -> bool:
+        """True si el binario existe y el remoto está configurado (cacheado)."""
+        binary, remote = _rclone_bin(), _rclone_remote()
+        key = (binary, remote, os.getenv('RCLONE_CONFIG') or '')
+        if key in cls._availability_cache:
+            return cls._availability_cache[key]
+        available = False
+        resolved = shutil.which(binary) if '/' not in binary else (
+            binary if os.access(binary, os.X_OK) else None
+        )
+        if resolved:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    binary, 'listremotes',
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+                remotes = {
+                    line.strip().rstrip(':')
+                    for line in stdout.decode('utf-8', 'replace').splitlines()
+                    if line.strip()
+                }
+                available = proc.returncode == 0 and remote in remotes
+            except Exception as e:
+                logger.warning(f"⚠️ rclone no disponible ({e}); se usará la API de Drive")
+        cls._availability_cache[key] = available
+        return available
+
+    @staticmethod
+    def remote_path(filename: str, subfolder: str | None = None) -> str:
+        parts = [p for p in (_rclone_upload_dir(), _safe_remote_part(subfolder or '')) if p]
+        parts.append(_safe_remote_part(Path(filename).name) or 'archivo')
+        return f"{_rclone_remote()}:{'/'.join(parts)}"
+
+    @classmethod
+    async def _link(cls, remote_path: str) -> str | None:
+        """Enlace compartible vía `rclone link`; None si el scope no lo permite."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                _rclone_bin(), 'link', remote_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+            link = stdout.decode('utf-8', 'replace').strip()
+            if proc.returncode == 0 and link.startswith('http'):
+                return link
+        except Exception as e:
+            logger.debug(f"rclone link no disponible para {remote_path}: {e}")
+        return None
+
+    @classmethod
+    async def upload(
+        cls,
+        file_path: Path,
+        subfolder: str | None = None,
+        progress_callback=None,
+    ) -> tuple[bool, dict | None, str | None]:
+        """Sube con `rclone copyto`. Sin timeout: pensado para archivos grandes."""
+        filename = file_path.name
+        total = file_path.stat().st_size
+        destination = cls.remote_path(filename, subfolder)
+        cmd = [
+            _rclone_bin(), 'copyto', str(file_path), destination,
+            '--stats=1s', '--stats-one-line', '-v',
+            '--retries', '3', '--low-level-retries', '10',
+            '--drive-chunk-size', '64M', '--transfers', '1',
+        ]
+        logger.info(f"📤 rclone: subiendo '{filename}' → {destination}")
+        upload_meter = TransferProgress()
+        if progress_callback:
+            try:
+                await progress_callback(render_transfer_status(
+                    "Subiendo", "Google Drive (rclone)", filename, 0, total, upload_meter,
+                ))
+            except Exception:
+                pass
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except Exception as e:
+            return False, None, f"No pude ejecutar rclone: {e}"
+
+        tail: deque[str] = deque(maxlen=20)
+        last_pct = -100.0
+        last_report = 0.0
+        assert proc.stderr is not None
+        async for raw in proc.stderr:
+            line = raw.decode('utf-8', 'replace').rstrip()
+            if not line:
+                continue
+            tail.append(line)
+            progress = parse_rclone_progress(line)
+            if not progress or not progress_callback:
+                continue
+            now = time.monotonic()
+            if progress['percent'] - last_pct < 5 and now - last_report < 3:
+                continue
+            last_pct, last_report = progress['percent'], now
+            try:
+                await progress_callback(render_transfer_status(
+                    "Subiendo", "Google Drive (rclone)", filename,
+                    progress['current'], progress['total'] or total, upload_meter,
+                    speed_override=progress['speed'],
+                ))
+            except Exception:
+                pass
+        await proc.wait()
+
+        if proc.returncode != 0:
+            detail = '\n'.join(list(tail)[-5:])
+            logger.error(f"❌ rclone falló ({proc.returncode}): {detail}")
+            return False, None, f"rclone falló (código {proc.returncode}):\n{detail}"
+
+        info = {
+            'name': filename,
+            'remote_path': destination,
+            'backend': 'rclone',
+        }
+        link = await cls._link(destination)
+        if link:
+            info['webViewLink'] = link
+        logger.info(f"✅ rclone subida completa: {destination}")
+        return True, info, None
+
+
+def _upload_api_sync(file_path, folder_id, mime_type, progress_emit) -> dict:
+    """Subida por API de Google (síncrona; ejecutar en un hilo)."""
+    service = _get_service()
+    metadata = {'name': file_path.name}
+    if folder_id:
+        metadata['parents'] = [folder_id]
+    media = MediaFileUpload(
+        str(file_path), mimetype=mime_type, resumable=True,
+        chunksize=8 * 1024 * 1024,
+    )
+    request = service.files().create(
+        body=metadata, media_body=media, fields='id,name,webViewLink',
+    )
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            progress_emit(status.resumable_progress or 0)
+    return response
+
+
 class DriveUploader:
-    """Sube archivos a Google Drive con barra de progreso."""
+    """Sube a Drive: rclone si está disponible, API de Google como fallback.
+
+    `folder_id`: si parece un ID de carpeta de Drive (25+ caracteres sin
+    espacios ni barras) se usa la API con esa carpeta. En cualquier otro
+    caso se interpreta como subcarpeta dentro de RCLONE_UPLOAD_DIR.
+    """
 
     @staticmethod
     async def upload(
@@ -609,58 +835,59 @@ class DriveUploader:
         progress_callback(text) → actualiza el mensaje de Telegram.
         Retorna (success, file_info_dict, error_msg).
         """
-        try:
-            service   = _get_service()
-            filename  = file_path.name
-            total_mb  = file_path.stat().st_size / (1024 * 1024)
-            upload_meter = TransferProgress()
+        folder_arg = (folder_id or '').strip() or None
+        looks_like_drive_id = bool(folder_arg and _DRIVE_ID_RE.match(folder_arg))
 
-            logger.info(f"📤 Drive: subiendo '{filename}' ({total_mb:.1f} MB)")
+        if not looks_like_drive_id and await RcloneUploader.is_available():
+            success, info, error = await RcloneUploader.upload(
+                file_path, subfolder=folder_arg, progress_callback=progress_callback,
+            )
+            if success:
+                return True, info, None
+            logger.warning(f"⚠️ rclone falló, probando API de Drive: {error}")
             if progress_callback:
-                await progress_callback(
-                    render_transfer_status(
-                        "Subiendo", "Google Drive", filename, 0,
-                        file_path.stat().st_size, upload_meter,
+                try:
+                    await progress_callback(
+                        "⚠️ <b>rclone falló</b>, reintentando con la API de Google Drive…"
                     )
-                )
+                except Exception:
+                    pass
+            folder_arg = None  # la subcarpeta rclone no es un ID válido para la API
 
-            metadata = {'name': filename}
-            if folder_id:
-                metadata['parents'] = [folder_id]
+        # ── Fallback: API de Google en un hilo (no bloquea el event loop) ──
+        try:
+            filename = file_path.name
+            total = file_path.stat().st_size
+            upload_meter = TransferProgress()
+            logger.info(f"📤 Drive API: subiendo '{filename}' ({total / (1024 * 1024):.1f} MB)")
+            if progress_callback:
+                await progress_callback(render_transfer_status(
+                    "Subiendo", "Google Drive", filename, 0, total, upload_meter,
+                ))
 
-            media = MediaFileUpload(
-                str(file_path),
-                mimetype=mime_type,
-                resumable=True,
-                chunksize=8 * 1024 * 1024,
-            )
-
-            request = service.files().create(
-                body=metadata,
-                media_body=media,
-                fields='id,name,webViewLink',
-            )
-
+            progress_state = [0]
+            task = asyncio.create_task(asyncio.to_thread(
+                _upload_api_sync, file_path, folder_arg, mime_type,
+                lambda current: progress_state.__setitem__(0, current),
+            ))
             last_reported = -10
-            response = None
-            while response is None:
-                status, response = request.next_chunk()
-                if status:
-                    pct = int(status.progress() * 100)
-                    uploaded_mb = (status.resumable_progress or 0) / (1024 * 1024)
-
-                    logger.info(f"📤 Drive {pct}% — {uploaded_mb:.1f}/{total_mb:.1f} MB")
-
+            while not task.done():
+                await asyncio.sleep(0.5)
+                current = progress_state[0]
+                if total > 0:
+                    pct = min(100, int(current * 100 / total))
                     if pct - last_reported >= 10 and progress_callback:
-                        await progress_callback(
-                            render_transfer_status(
+                        logger.info(f"📤 Drive API {pct}%")
+                        try:
+                            await progress_callback(render_transfer_status(
                                 "Subiendo", "Google Drive", filename,
-                                status.resumable_progress or 0, file_path.stat().st_size, upload_meter,
-                            )
-                        )
+                                current, total, upload_meter,
+                            ))
+                        except Exception:
+                            pass
                         last_reported = pct
-
-            logger.info(f"✅ Drive subida completa: {response.get('webViewLink', '')}")
+            response = await task
+            logger.info(f"✅ Drive API subida completa: {response.get('webViewLink', '')}")
             return True, response, None
 
         except Exception as e:

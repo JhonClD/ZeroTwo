@@ -316,6 +316,19 @@ export GOOGLE_DRIVE_FOLDER_ID="ID_DE_LA_CARPETA"
 python main.py
 ```
 
+`/gdrive_upload` usa **rclone** como backend principal si está instalado y el
+remoto existe; si no, usa la API de Google. Variables opcionales:
+
+```bash
+export RCLONE_BIN="rclone"          # binario (default: rclone)
+export RCLONE_REMOTE="drive"        # remoto configurado (default: drive)
+export RCLONE_UPLOAD_DIR="RikkaUploads"  # carpeta destino (default)
+```
+
+Uso: `/gdrive_upload` sube a `RCLONE_UPLOAD_DIR`, `/gdrive_upload Anime`
+a la subcarpeta `Anime` dentro de ella, y `/gdrive_upload ID_DE_CARPETA`
+fuerza la API con esa carpeta.
+
 También puedes indicar una carpeta para una subida concreta:
 
 ```text
