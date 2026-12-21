@@ -60,14 +60,16 @@ def register(app):
 ├ 🔶 MediaFire — mediafire.com
 ├ ☁️ /gdrive &lt;url_o_id&gt; — Descargar de Drive
 ├ Carpeta pública: elegir archivo o descargar todo; requiere GOOGLE_DRIVE_API_KEY
-├ 📤 /gdrive_upload [subcarpeta|folder_id] — Subir a Drive (rclone, API fallback)
+├ 📤 /gdrive_upload [subcarpeta|folder_id] — Lote a Drive (rclone, API fallback)
+├ 📦 Envía varios archivos/álbumes; /done, /listo o /fin cierra el lote
+├ 🚫 /cancel_lote — Cancelar archivos pendientes del lote
 ├ ☁️ Drime — pega un enlace público; si es carpeta, elige un archivo
 ├ Drime requiere que el enlace permita descargar; no pide token de cuenta
 ├ ☁️ GoFile — pega un enlace público https://gofile.io/d/ID
 └ Si es carpeta, elige el archivo; no requiere una cuenta personal
 
 ├ 📁 /drive_sync — Guardar para sincronización Android
-└ Después envía un documento, foto, video o audio
+└ Lote igual que Drive: varios archivos y /done para cerrar
 
 <b>1️⃣1️⃣ Torrents</b>
 ├ Pega un enlace magnet directamente

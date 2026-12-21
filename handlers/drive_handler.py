@@ -9,6 +9,7 @@ import uuid
 from html import escape
 from pathlib import Path
 from pyrogram import filters, enums
+from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import Message
 from downloaders.drive_downloader import (
     DriveDownloader,
@@ -18,6 +19,9 @@ from downloaders.drive_downloader import (
     take_video_screenshots,
 )
 from utils.download_queue import download_queue
+from utils.drive_batch import (
+    DOWNLOADING, UPLOADING, DriveBatch, batch_idle_seconds,
+)
 from utils.transfer_status import TransferProgress, format_bytes, format_file_info, render_transfer_status
 
 logger = logging.getLogger(__name__)
@@ -194,27 +198,143 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
         file_path.unlink(missing_ok=True)
         logger.info("🗑️ Archivo temporal eliminado")
 
-    # ── Subida a Drive: rclone principal, API como fallback ───────────────────
+    # ── Lotes de subida a Drive / sincronización local ───────────────────────
+    # Un lote por usuario: /gdrive_upload [subcarpeta] abre, los archivos se
+    # encolan (álbumes incluidos), /done|/listo|/fin cierra, el cierre
+    # automático llega tras DRIVE_BATCH_IDLE_SECONDS sin archivos nuevos y
+    # /cancel_lote descarta lo pendiente. drive_sync comparte la misma cola.
+    batches: dict[int, DriveBatch] = {}
+
+    def _batch_help(idle: float) -> str:
+        cierre = (f"\n⏱️ Se cierra solo tras {int(idle)} s sin archivos nuevos."
+                  if idle > 0 else "")
+        return (
+            "\n\n📦 <b>Lote:</b> envía uno o varios archivos seguidos (también álbumes); "
+            "se suben en orden, uno a uno.\n"
+            "✔️ Cerrar lote: /done · /listo · /fin\n"
+            "🚫 Cancelar pendientes: /cancel_lote"
+            f"{cierre}"
+        )
+
+    async def _open_batch(message: Message, action: str, folder_id=None,
+                          destino_info: str = ""):
+        user_id = message.from_user.id
+        old = batches.get(user_id)
+        if old is not None and not old.done:
+            await message.reply_text(
+                "📦 Ya tienes un lote abierto. Envía más archivos, ciérralo con "
+                "/done o cancélalo con /cancel_lote.",
+                parse_mode=enums.ParseMode.HTML,
+            )
+            return None
+        idle = batch_idle_seconds()
+        status_msg = await message.reply_text(
+            f"☁️ <b>{'Sincronización local' if action == 'drive_sync' else 'Subida a Drive'}</b>"
+            f"{destino_info}{_batch_help(idle)}",
+            parse_mode=enums.ParseMode.HTML,
+        )
+        edit_state = {"last": 0.0, "text": None}
+
+        async def on_update(batch: DriveBatch, force: bool):
+            text = batch.render()
+            now = time.monotonic()
+            if not force and now - edit_state["last"] < 3:
+                return
+            if text == edit_state["text"]:
+                return
+            try:
+                await status_msg.edit_text(text, parse_mode=enums.ParseMode.HTML,
+                                           disable_web_page_preview=True)
+                edit_state.update(last=now, text=text)
+            except MessageNotModified:
+                edit_state.update(last=now, text=text)
+            except FloodWait as e:
+                edit_state["last"] = now + min(int(getattr(e, "value", 5) or 5), 60)
+                logger.warning("FloodWait editando estado del lote: %ss", e.value)
+            except Exception:
+                logger.debug("No se pudo editar el estado del lote", exc_info=True)
+            if batch.done:
+                batches.pop(user_id, None)
+                if user_states.get(user_id, {}).get("action") == action:
+                    user_states.pop(user_id, None)
+
+        async def process_item(batch: DriveBatch, item):
+            msg = item.payload
+            user_dir = download_dir / f"user_{user_id}"
+            user_dir.mkdir(parents=True, exist_ok=True)
+            await batch.progress(item, DOWNLOADING, 0)
+            last_pct = [-10]
+
+            async def dl_progress(current, total):
+                if not total:
+                    return
+                pct = min(100, int(current * 100 / total))
+                if pct - last_pct[0] >= 10 or pct == 100:
+                    last_pct[0] = pct
+                    await batch.progress(item, DOWNLOADING, pct)
+
+            file_path = Path(await msg.download(
+                file_name=str(user_dir / item.name), progress=dl_progress,
+            ))
+            try:
+                item.size = file_path.stat().st_size
+                if action == "drive_sync":
+                    await batch.progress(item, UPLOADING, 0)
+                    sync_dir.mkdir(parents=True, exist_ok=True)
+                    target = sync_dir / item.name
+                    # No pisar un archivo previo con el mismo nombre
+                    if target.exists():
+                        from utils.drive_batch import dedupe_name
+                        existing = {p.name for p in sync_dir.iterdir()}
+                        target = sync_dir / dedupe_name(item.name, existing)
+                        item.name = target.name
+                    file_path.replace(target)
+                    item.link = str(target)
+                    return
+                await batch.progress(item, UPLOADING, 0)
+
+                async def tg_progress(text):
+                    # DriveUploader reporta texto renderizado; extraemos el %
+                    import re as _re
+                    m = _re.search(r"(\d{1,3})\s*%", text or "")
+                    if m:
+                        await batch.progress(item, UPLOADING, int(m.group(1)))
+
+                success, info, error = await DriveUploader.upload(
+                    file_path, folder_id, mime_type=item.mime_type,
+                    progress_callback=tg_progress,
+                )
+                if not success:
+                    raise RuntimeError(str(error)[:160])
+                info = info or {}
+                item.link = info.get("webViewLink") or (
+                    f"https://drive.google.com/file/d/{info['id']}/view"
+                    if info.get("id") else info.get("remote_path")
+                )
+            finally:
+                file_path.unlink(missing_ok=True)
+
+        batch = DriveBatch(
+            process_item=process_item, on_update=on_update, idle_seconds=idle,
+            title="Sincronización local" if action == "drive_sync" else "Subida a Drive",
+        )
+        batches[user_id] = batch
+        user_states[user_id] = {"action": action, "step": "batch",
+                                "folder_id": folder_id}
+        return batch
+
     @app.on_message(filters.command(['gdrive_upload', 'drive_upload', 'updrive']))
     async def gdrive_upload_start(client, message: Message):
-        """Activa el modo de subida a Drive. El siguiente archivo enviado se subirá.
+        """Abre un lote de subida a Drive (rclone principal, API fallback).
 
         Sin argumento: rclone a RCLONE_UPLOAD_DIR si está disponible; si no,
         API a la carpeta por defecto. Con un nombre corto: subcarpeta dentro
         de RCLONE_UPLOAD_DIR (rclone). Con un ID largo de carpeta: API.
         """
-        user_id = message.from_user.id
-        args    = message.text.split(maxsplit=1)
+        args = message.text.split(maxsplit=1)
         explicit = args[1].strip() if len(args) > 1 else None
         rclone_ready = await RcloneUploader.is_available()
         folder_id = explicit if explicit else (None if rclone_ready else default_folder_id)
-
-        user_states[user_id] = {
-            'action': 'gdrive_upload',
-            'step':   'waiting_file',
-            'folder_id': folder_id,
-        }
-
         if explicit and len(explicit) >= 25 and ' ' not in explicit and '/' not in explicit:
             folder_info = f"\n📁 Carpeta destino (API): <code>{escape(explicit)}</code>"
         elif rclone_ready:
@@ -224,156 +344,70 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
             folder_info = f"\n📁 Carpeta destino (API): <code>{escape(folder_id)}</code>"
         else:
             folder_info = "\n📁 Carpeta destino: Mi unidad"
-        await message.reply_text(
-            f"☁️ <b>Modo Subida a Drive</b>{folder_info}\n\n"
-            "Envíame un documento, foto, video o audio para subirlo a Google Drive.\n"
-            "Uso: <code>/gdrive_upload</code> · <code>/gdrive_upload subcarpeta</code> · "
-            "<code>/gdrive_upload ID_DE_CARPETA</code>",
-            parse_mode=enums.ParseMode.HTML
-        )
+        await _open_batch(message, 'gdrive_upload', folder_id, folder_info)
 
-    # ── Copia local para sincronización Android, sin API ──────────────────────
     @app.on_message(filters.command(['drive_sync', 'sync_drive']))
     async def drive_sync_start(client, message: Message):
-        """Activa el modo que guarda el siguiente archivo en la carpeta compartida."""
+        """Abre un lote que guarda los archivos en la carpeta compartida."""
         if sync_dir is None:
             await message.reply_text("❌ La carpeta de sincronización no está configurada.")
             return
-        user_id = message.from_user.id
-        user_states[user_id] = {
-            'action': 'drive_sync',
-            'step': 'waiting_file',
-        }
-        await message.reply_text(
-            f"📁 <b>Modo sincronización local</b>\n\n"
-            f"Envía el archivo y se guardará en:\n<code>{escape(str(sync_dir))}</code>\n\n"
-            "Una aplicación de sincronización podrá copiarlo a Google Drive.",
-            parse_mode=enums.ParseMode.HTML,
+        await _open_batch(
+            message, 'drive_sync', None,
+            f"\n📁 Carpeta local: <code>{escape(str(sync_dir))}</code>",
         )
+
+    @app.on_message(filters.command(['done', 'listo', 'fin']))
+    async def batch_close(client, message: Message):
+        batch = batches.get(message.from_user.id)
+        if batch is None or batch.done:
+            return
+        batch.close()
+        if not batch.items:
+            await message.reply_text("📦 Lote cerrado sin archivos.")
+            batches.pop(message.from_user.id, None)
+            user_states.pop(message.from_user.id, None)
+        else:
+            await batch._notify(force=True)
+
+    @app.on_message(filters.command(['cancel_lote', 'cancelar_lote']))
+    async def batch_cancel(client, message: Message):
+        batch = batches.get(message.from_user.id)
+        if batch is None or batch.done:
+            await message.reply_text("📦 No tienes un lote abierto.")
+            return
+        n = batch.cancel()
+        await message.reply_text(
+            f"🚫 Lote cancelado: {n} archivo(s) pendiente(s) descartado(s). "
+            "El que estuviera en curso termina igual."
+        )
+        await batch._notify(force=True)
 
     @app.on_message(filters.document | filters.photo | filters.video | filters.audio)
     async def gdrive_upload_file(client, message: Message):
-        """Recibe el archivo y lo sube a Drive si el estado es gdrive_upload."""
+        """Encola el archivo en el lote abierto del usuario (álbumes incluidos)."""
         user_id = message.from_user.id
-
-        if user_id not in user_states:
+        batch = batches.get(user_id)
+        if batch is None or batch.done:
             return
-        state = user_states[user_id]
-        action = state.get('action')
-        if action not in ('gdrive_upload', 'drive_sync') or state.get('step') != 'waiting_file':
-            return
-
-        folder_id = state.get('folder_id')
-        user_dir  = download_dir / f"user_{user_id}"
-        user_dir.mkdir(exist_ok=True)
-
         media = message.document or message.photo or message.video or message.audio
         if not media:
             return
-
         original_name = getattr(media, 'file_name', None)
         if original_name:
             filename = Path(original_name).name
         else:
             suffix = '.jpg' if message.photo else ''
             filename = f"file_{media.file_unique_id}{suffix}"
-        filename = filename or f"file_{media.file_unique_id}"
-        mime_type = getattr(media, 'mime_type', None) or ('image/jpeg' if message.photo else 'application/octet-stream')
-
-        download_meter = TransferProgress()
-        status_msg = await message.reply_text(
-            render_transfer_status("Descargando", "Telegram", filename, 0, getattr(media, 'file_size', 0) or 0, download_meter),
-            parse_mode=enums.ParseMode.HTML,
-        )
-        last_download_pct = [0]
-
-        async def telegram_download_progress(current, total):
-            if total:
-                pct = min(100, int(current * 100 / total))
-                if pct - last_download_pct[0] < 10 and pct != 100:
-                    return
-                last_download_pct[0] = pct
-            await status_msg.edit_text(
-                render_transfer_status(
-                    "Descargando", "Telegram", filename, current, total, download_meter,
-                ),
-                parse_mode=enums.ParseMode.HTML,
-            )
-
-        try:
-            file_path = Path(await message.download(
-                file_name=str(user_dir / filename),
-                progress=telegram_download_progress,
-            ))
-
-            file_size = file_path.stat().st_size / (1024 * 1024)
-            logger.info(f"✅ Archivo descargado: {file_path.name} ({file_size:.1f} MB)")
-
-            if action == 'drive_sync':
-                sync_dir.mkdir(parents=True, exist_ok=True)
-                target_path = sync_dir / file_path.name
-                file_path.replace(target_path)
-                await status_msg.edit_text(
-                    f"✅ <b>Archivo guardado en Termux</b>\n"
-                    f"📄 {escape(target_path.name)}\n"
-                    f"📦 {format_bytes(target_path.stat().st_size)}\n\n"
-                    "La aplicación de sincronización puede subirlo a Google Drive.",
-                    parse_mode=enums.ParseMode.HTML,
-                )
-                del user_states[user_id]
-                return
-
-            await status_msg.edit_text(
-                render_transfer_status(
-                    "Subiendo", "Google Drive", file_path.name, 0,
-                    file_path.stat().st_size, TransferProgress(),
-                ),
-                parse_mode=enums.ParseMode.HTML,
-            )
-
-            async def tg_progress(text):
-                try:
-                    await status_msg.edit_text(text, parse_mode=enums.ParseMode.HTML)
-                except Exception:
-                    pass
-
-            success, info, error = await DriveUploader.upload(
-                file_path,
-                folder_id,
-                mime_type=mime_type,
-                progress_callback=tg_progress,
-            )
-
-            if success:
-                link = info.get('webViewLink') or (
-                    f"https://drive.google.com/file/d/{info['id']}/view"
-                    if info.get('id') else None
-                )
-                destino = (
-                    f"🔗 {escape(link, quote=True)}" if link
-                    else f"📁 Ruta en Drive: <code>{escape(info.get('remote_path', 'Mi unidad'))}</code>"
-                )
-                await status_msg.edit_text(
-                    f"✅ <b>Subido a Google Drive</b>\n"
-                    f"📄 <code>{escape(info.get('name', file_path.name))}</code>\n"
-                    f"📦 {format_bytes(file_path.stat().st_size)}\n"
-                    f"{destino}",
-                    parse_mode=enums.ParseMode.HTML
-                )
-                logger.info(f"✅ Subida completa: {link or info.get('remote_path')}")
-            else:
-                await status_msg.edit_text(
-                    f"❌ <b>Error subiendo a Drive</b>\n{escape(str(error))}",
-                    parse_mode=enums.ParseMode.HTML
-                )
-
-            file_path.unlink(missing_ok=True)
-            del user_states[user_id]
-
-        except Exception as e:
-            logger.error(f"❌ Error en subida Drive: {e}", exc_info=True)
-            user_states.pop(user_id, None)
-            await status_msg.edit_text(f"❌ Error: {escape(str(e)[:200])}", parse_mode=enums.ParseMode.HTML)
+        mime_type = getattr(media, 'mime_type', None) or (
+            'image/jpeg' if message.photo else 'application/octet-stream')
+        item = batch.add(filename, getattr(media, 'file_size', 0) or 0,
+                         payload=message, mime_type=mime_type)
+        if item is None:
+            await message.reply_text(
+                "📦 El lote ya se cerró. Abre otro con /gdrive_upload.")
+            return
+        await batch._notify(force=False)
 
 
 # ── Helpers internos ──────────────────────────────────────────────────────────
