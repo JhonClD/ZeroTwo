@@ -33,7 +33,7 @@ from bs4 import BeautifulSoup
 from pyrogram import filters, enums
 from pyrogram.types import Message
 
-from downloaders import GoFileDownloader, MEGADownloader, MediaFireDownloader, YourUploadDownloader
+from downloaders import GoFileDownloader, MEGADownloader, MediaFireDownloader, VoeDownloader, YourUploadDownloader
 from utils.transfer_status import TransferProgress
 
 logger = logging.getLogger(__name__)
@@ -687,10 +687,11 @@ def ordenar_servidores(srvs: list[dict], fuente: str = 'tioanime') -> list[dict]
     mediafire = [s for s in srvs if s['nombre'] == 'mediafire']
     yourupload = [s for s in srvs if s['nombre'] == 'yourupload']
     gofile = [s for s in srvs if s['nombre'] == 'gofile']
+    voe = [s for s in srvs if s['nombre'] == 'voe']
 
     if fuente == 'latanime':
-        return mediafire + mega + gofile
-    return yourupload + mega
+        return mediafire + mega + gofile + voe
+    return yourupload + mega + voe
 
 async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
     titulo   = ep['titulo']
@@ -785,7 +786,7 @@ async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
 
         for srv in orden:
             nombre_servidor = (srv.get('nombre') or 'servidor').upper()
-            procesables = ('mediafire', 'mega', 'gofile') if fuente == 'latanime' else ('yourupload', 'mega')
+            procesables = ('mediafire', 'mega', 'gofile', 'voe') if fuente == 'latanime' else ('yourupload', 'mega', 'voe')
             if srv['nombre'] not in procesables:
                 continue
             server_label = {
@@ -793,6 +794,7 @@ async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
                 'mega': 'MEGA',
                 'mediafire': 'MediaFire',
                 'gofile': 'GoFile',
+                'voe': 'VOE',
             }.get(srv['nombre'], nombre_servidor)
             await update_card(_build_episode_card(
                 titulo, ep_num, fuente, idioma, ep_url, server_label, quality, 'download'
@@ -811,6 +813,11 @@ async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
                     )
                 elif srv['nombre'] == 'yourupload':
                     ok, fpath, err = await YourUploadDownloader.download(
+                        srv['url'], tmp_dir, file_name, progress_callback=progress_callback,
+                        status_renderer=status_renderer,
+                    )
+                elif srv['nombre'] == 'voe':
+                    ok, fpath, err = await VoeDownloader.download(
                         srv['url'], tmp_dir, file_name, progress_callback=progress_callback,
                         status_renderer=status_renderer,
                     )
