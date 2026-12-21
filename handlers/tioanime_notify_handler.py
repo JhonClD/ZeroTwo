@@ -691,7 +691,7 @@ def ordenar_servidores(srvs: list[dict], fuente: str = 'tioanime') -> list[dict]
 
     if fuente == 'latanime':
         return mediafire + mega + gofile + voe
-    return yourupload + mega + voe
+    return yourupload + voe + mega
 
 async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
     titulo   = ep['titulo']
