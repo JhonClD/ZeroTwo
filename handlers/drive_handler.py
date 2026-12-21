@@ -262,16 +262,20 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
             msg = item.payload
             user_dir = download_dir / f"user_{user_id}"
             user_dir.mkdir(parents=True, exist_ok=True)
-            await batch.progress(item, DOWNLOADING, 0)
-            last_pct = [-10]
+            await batch.progress(item, DOWNLOADING, 0, current=0)
+            last_pct = [-10.0]
+            dl_meter = TransferProgress()
 
             async def dl_progress(current, total):
                 if not total:
                     return
-                pct = min(100, int(current * 100 / total))
-                if pct - last_pct[0] >= 10 or pct == 100:
+                pct = min(100.0, current * 100 / total)
+                if pct - last_pct[0] >= 5 or pct == 100:
                     last_pct[0] = pct
-                    await batch.progress(item, DOWNLOADING, pct)
+                    snapshot = dl_meter.snapshot(current, total)
+                    await batch.progress(
+                        item, DOWNLOADING, pct, current=current,
+                        speed=snapshot["speed"], eta=snapshot["eta"])
 
             file_path = Path(await msg.download(
                 file_name=str(user_dir / item.name), progress=dl_progress,
@@ -279,7 +283,7 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
             try:
                 item.size = file_path.stat().st_size
                 if action == "drive_sync":
-                    await batch.progress(item, UPLOADING, 0)
+                    await batch.progress(item, UPLOADING, 0, current=0)
                     sync_dir.mkdir(parents=True, exist_ok=True)
                     target = sync_dir / item.name
                     # No pisar un archivo previo con el mismo nombre
@@ -291,14 +295,22 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
                     file_path.replace(target)
                     item.link = str(target)
                     return
-                await batch.progress(item, UPLOADING, 0)
+                await batch.progress(item, UPLOADING, 0, current=0)
 
                 async def tg_progress(text):
-                    # DriveUploader reporta texto renderizado; extraemos el %
+                    # DriveUploader reporta el bloque estilo CID; extraemos
+                    # porcentaje, bytes procesados y velocidad para el lote.
                     import re as _re
-                    m = _re.search(r"(\d{1,3})\s*%", text or "")
-                    if m:
-                        await batch.progress(item, UPLOADING, int(m.group(1)))
+                    from utils.transfer_status import parse_bytes as _pb
+                    pct_m = _re.search(r"\]\s*([\d.]+)%", text or "")
+                    if not pct_m:
+                        return
+                    cur_m = _re.search(r"Processed:\s*([\d.]+\s*[KMGT]?B)", text)
+                    spd_m = _re.search(r"Speed:\s*([\d.]+\s*[KMGT]?B)/s", text)
+                    await batch.progress(
+                        item, UPLOADING, float(pct_m.group(1)),
+                        current=_pb(cur_m.group(1)) if cur_m else None,
+                        speed=_pb(spd_m.group(1)) if spd_m else None)
 
                 success, info, error = await DriveUploader.upload(
                     file_path, folder_id, mime_type=item.mime_type,
@@ -317,6 +329,7 @@ def register(app, user_states, download_dir, default_folder_id=None, sync_dir=No
         batch = DriveBatch(
             process_item=process_item, on_update=on_update, idle_seconds=idle,
             title="Sincronización local" if action == "drive_sync" else "Subida a Drive",
+            upload_label="Guardando en local" if action == "drive_sync" else "Subiendo a Drive",
         )
         batches[user_id] = batch
         user_states[user_id] = {"action": action, "step": "batch",

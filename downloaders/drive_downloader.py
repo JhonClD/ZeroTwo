@@ -19,7 +19,10 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from utils.transfer_status import TransferProgress, format_file_info, parse_bytes, render_transfer_status
+from utils.transfer_status import (
+    TransferProgress, format_file_info, parse_bytes, render_drive_status,
+    render_transfer_status,
+)
 
 logger = logging.getLogger(__name__)
 DRIVE_DOWNLOAD_URL = 'https://drive.google.com/uc'
@@ -733,11 +736,11 @@ class RcloneUploader:
             '--drive-chunk-size', '64M', '--transfers', '1',
         ]
         logger.info(f"📤 rclone: subiendo '{filename}' → {destination}")
-        upload_meter = TransferProgress()
+        started_at = time.monotonic()
         if progress_callback:
             try:
-                await progress_callback(render_transfer_status(
-                    "Subiendo", "Google Drive (rclone)", filename, 0, total, upload_meter,
+                await progress_callback(render_drive_status(
+                    filename, 0, total, "Subiendo a Drive", elapsed=0,
                 ))
             except Exception:
                 pass
@@ -767,10 +770,11 @@ class RcloneUploader:
                 continue
             last_pct, last_report = progress['percent'], now
             try:
-                await progress_callback(render_transfer_status(
-                    "Subiendo", "Google Drive (rclone)", filename,
-                    progress['current'], progress['total'] or total, upload_meter,
-                    speed_override=progress['speed'],
+                await progress_callback(render_drive_status(
+                    filename, progress['current'], progress['total'] or total,
+                    "Subiendo a Drive",
+                    elapsed=time.monotonic() - started_at,
+                    speed=progress['speed'], eta=progress.get('eta'),
                 ))
             except Exception:
                 pass
@@ -859,10 +863,11 @@ class DriveUploader:
             filename = file_path.name
             total = file_path.stat().st_size
             upload_meter = TransferProgress()
+            started_at = time.monotonic()
             logger.info(f"📤 Drive API: subiendo '{filename}' ({total / (1024 * 1024):.1f} MB)")
             if progress_callback:
-                await progress_callback(render_transfer_status(
-                    "Subiendo", "Google Drive", filename, 0, total, upload_meter,
+                await progress_callback(render_drive_status(
+                    filename, 0, total, "Subiendo a Drive", elapsed=0,
                 ))
 
             progress_state = [0]
@@ -879,9 +884,11 @@ class DriveUploader:
                     if pct - last_reported >= 10 and progress_callback:
                         logger.info(f"📤 Drive API {pct}%")
                         try:
-                            await progress_callback(render_transfer_status(
-                                "Subiendo", "Google Drive", filename,
-                                current, total, upload_meter,
+                            snapshot = upload_meter.snapshot(current, total)
+                            await progress_callback(render_drive_status(
+                                filename, current, total, "Subiendo a Drive",
+                                elapsed=time.monotonic() - started_at,
+                                speed=snapshot["speed"], eta=snapshot["eta"],
                             ))
                         except Exception:
                             pass

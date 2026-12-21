@@ -18,7 +18,10 @@ from html import escape
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from utils.transfer_status import format_bytes
+from utils.transfer_status import (
+    format_bytes, format_compact_bytes, format_compact_duration,
+    render_drive_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +78,11 @@ class BatchItem:
     payload: object = None    # mensaje de Telegram u objeto del handler
     mime_type: str = "application/octet-stream"
     status: str = QUEUED
-    percent: int = 0
+    percent: float = 0.0
+    current: int = 0                    # bytes procesados del archivo en curso
+    speed: float | None = None          # bytes/s recientes
+    eta: float | None = None            # segundos estimados
+    started_at: float | None = None     # inicio del archivo en curso
     link: str | None = None   # enlace o ruta remota al terminar
     error: str | None = None
 
@@ -88,6 +95,7 @@ class DriveBatch:
     on_update: Callable[["DriveBatch", bool], Awaitable[None]] | None = None
     idle_seconds: float = field(default_factory=batch_idle_seconds)
     title: str = "Subida a Drive"
+    upload_label: str = "Subiendo a Drive"
 
     items: list[BatchItem] = field(default_factory=list)
     closed: bool = False       # ya no acepta archivos nuevos
@@ -189,11 +197,13 @@ class DriveBatch:
                     item.status = CANCELLED
                     continue
                 item.status = DOWNLOADING
+                item.started_at = time.monotonic()
                 try:
                     await self.process_item(self, item)
                     if item.status not in (DONE, ERROR):
                         item.status = DONE
-                        item.percent = 100
+                        item.percent = 100.0
+                        item.current = item.size
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # un archivo malo no mata el lote
@@ -214,11 +224,24 @@ class DriveBatch:
         except Exception:
             logger.debug("on_update del lote falló", exc_info=True)
 
-    async def progress(self, item: BatchItem, status: str, percent: int = 0) -> None:
-        """Actualiza estado/% de un ítem y avisa (el handler hace throttling)."""
+    async def progress(self, item: BatchItem, status: str, percent: float = 0,
+                       current: int | None = None,
+                       speed: float | None = None,
+                       eta: float | None = None) -> None:
+        """Actualiza estado/progreso de un ítem y avisa (throttling en handler)."""
         changed = item.status != status
         item.status = status
-        item.percent = max(0, min(100, int(percent)))
+        item.percent = max(0.0, min(100.0, float(percent or 0)))
+        if current is not None:
+            item.current = max(0, int(current))
+        elif item.size:
+            item.current = int(item.size * item.percent / 100)
+        if speed is not None:
+            item.speed = max(0.0, float(speed))
+        if eta is not None:
+            item.eta = max(0.0, float(eta))
+        elif item.speed and item.size:
+            item.eta = max(0, item.size - item.current) / item.speed
         await self._notify(force=changed)
 
     # ── Presentación ─────────────────────────────────────────────────────────
@@ -230,36 +253,70 @@ class DriveBatch:
     def finished_count(self) -> int:
         return sum(1 for i in self.items if i.status in (DONE, ERROR, CANCELLED))
 
+    def _status_label(self, item: BatchItem) -> str:
+        return {
+            QUEUED: "En cola",
+            DOWNLOADING: "Descargando de Telegram",
+            UPLOADING: self.upload_label,
+            DONE: "Completado",
+            ERROR: "Error",
+            CANCELLED: "Cancelado",
+        }.get(item.status, item.status)
+
     def render(self) -> str:
         total = len(self.items)
         ok = sum(1 for i in self.items if i.status == DONE)
         bad = sum(1 for i in self.items if i.status == ERROR)
+        cancelled = sum(1 for i in self.items if i.status == CANCELLED)
+        queued = sum(1 for i in self.items if i.status == QUEUED)
+        if not self.items:
+            return (f"☁️ <b>{escape(self.title)}</b>\n"
+                    "┠ Status: En cola\n"
+                    "┠ File: 0/0")
+        current_item = next(
+            (i for i in self.items if i.status in (DOWNLOADING, UPLOADING)),
+            next((i for i in self.items if i.status == QUEUED), self.items[-1]),
+        )
+        index = self.items.index(current_item) + 1
+        now = time.monotonic()
+        elapsed = None
+        if current_item.started_at is not None:
+            end = self.finished_at if self.done else now
+            elapsed = max(0.0, (end or now) - current_item.started_at)
+        current_bytes = current_item.current
+        if current_item.status == DONE:
+            current_bytes = current_item.size
+        elif not current_bytes and current_item.size and current_item.percent:
+            current_bytes = int(current_item.size * current_item.percent / 100)
+        lines = [render_drive_status(
+            current_item.name, current_bytes, current_item.size,
+            self._status_label(current_item),
+            file_index=index, file_total=total,
+            elapsed=elapsed, speed=current_item.speed, eta=current_item.eta,
+        ), ""]
         if self.done:
             head = "🚫 <b>Lote cancelado</b>" if self.cancelled else "✅ <b>Lote terminado</b>"
-        elif self.closed:
-            head = f"☁️ <b>{escape(self.title)}</b> · lote cerrado, procesando"
+            batch_elapsed = format_compact_duration(
+                (self.finished_at or now) - self.started_at)
+            lines.append(
+                f"{head} · Subidos {ok}/{total}"
+                + (f" · fallidos {bad}" if bad else "")
+                + (f" · cancelados {cancelled}" if cancelled else "")
+                + f" · {format_compact_bytes(self.total_size)} · {batch_elapsed}")
         else:
-            head = f"☁️ <b>{escape(self.title)}</b> · envía más archivos o /done para cerrar"
-        lines = [
-            head,
-            f"📦 {self.finished_count}/{total} · {format_bytes(self.total_size)}"
-            + (f" · ✅ {ok}" if ok else "") + (f" · ❌ {bad}" if bad else ""),
-            "",
-        ]
+            lines.append(
+                f"📦 {ok}/{total} subidos"
+                + (f" · ❌ {bad} fallidos" if bad else "")
+                + (f" · ⏳ {queued} en cola" if queued else "")
+                + f" · {format_compact_bytes(self.total_size)}"
+                + ("" if self.closed else " · envía más o /done para cerrar"))
         for item in self.items:
-            icon = _ICONS.get(item.status, "⏳")
-            extra = ""
-            if item.status in (DOWNLOADING, UPLOADING) and item.percent:
-                extra = f" {item.percent}%"
-            elif item.status == ERROR and item.error:
-                extra = f" — {escape(item.error)}"
-            lines.append(f"{icon} <code>{escape(item.name)}</code> "
-                         f"({format_bytes(item.size)}){extra}")
             if item.status == DONE and item.link:
+                lines.append(f"✅ <code>{escape(item.name)}</code>")
                 lines.append(f"   🔗 {escape(item.link, quote=True)}")
-        if self.done:
-            elapsed = int((self.finished_at or time.monotonic()) - self.started_at)
-            lines += ["", f"🏁 Subidos {ok}/{total}"
-                      + (f" · fallidos {bad}" if bad else "")
-                      + f" · {format_bytes(self.total_size)} · {elapsed // 60}m {elapsed % 60:02d}s"]
+            elif item.status == ERROR:
+                lines.append(f"❌ <code>{escape(item.name)}</code>"
+                             + (f" — {escape(item.error)}" if item.error else ""))
+            elif item.status == CANCELLED and self.done:
+                lines.append(f"🚫 <code>{escape(item.name)}</code>")
         return "\n".join(lines)

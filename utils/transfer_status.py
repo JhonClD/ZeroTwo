@@ -84,6 +84,96 @@ def progress_bar(percent: float, width: int = 12) -> str:
     return "▓" * filled + "░" * (width - filled)
 
 
+# ── Formato Drive estilo CID ─────────────────────────────────────────────────
+# Solo para el uploader de Drive (lote y subida individual); el resto de
+# handlers sigue con render_transfer_status.
+
+def format_compact_bytes(value: int | float) -> str:
+    """Bytes con unidad adaptativa, 2 decimales y sin espacio: 199.00MB."""
+    try:
+        number = max(0.0, float(value))
+    except (TypeError, ValueError):
+        number = 0.0
+    for unit in _UNITS:
+        if number < 1024 or unit == _UNITS[-1]:
+            return f"{number:.2f}{unit}"
+        number /= 1024
+    return f"{number:.2f}PB"
+
+
+def format_compact_duration(seconds: float | None) -> str:
+    """Duración compacta: 45s, 1m9s, 1h2m. — si no se puede estimar."""
+    if seconds is None:
+        return "—"
+    try:
+        total = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes}m"
+    if minutes:
+        return f"{minutes}m{secs}s"
+    return f"{secs}s"
+
+
+def drive_progress_bar(percent: float, width: int = 13) -> str:
+    """Barra de 13 celdas: ■ llenas, ▨ celda parcial en curso, □ vacías."""
+    width = max(1, int(width))
+    try:
+        bounded = min(100.0, max(0.0, float(percent)))
+    except (TypeError, ValueError):
+        bounded = 0.0
+    exact = width * bounded / 100
+    filled = min(width, int(exact))
+    partial = 1 if filled < width and exact - filled > 0 else 0
+    return "■" * filled + "▨" * partial + "□" * (width - filled - partial)
+
+
+def render_drive_status(
+    filename: str,
+    current: int | float,
+    total: int | float,
+    status: str,
+    file_index: int = 1,
+    file_total: int = 1,
+    elapsed: float | None = None,
+    speed: int | float | None = None,
+    eta: float | None = None,
+) -> str:
+    """Bloque de estado de Drive estilo CID para el archivo en curso."""
+    try:
+        current_bytes = max(0, int(current or 0))
+    except (TypeError, ValueError, OverflowError):
+        current_bytes = 0
+    try:
+        total_bytes = max(0, int(total or 0))
+    except (TypeError, ValueError, OverflowError):
+        total_bytes = 0
+    percent = min(100.0, current_bytes * 100.0 / total_bytes) if total_bytes else 0.0
+    speed_value = None
+    if speed is not None:
+        try:
+            speed_value = max(0.0, float(speed))
+        except (TypeError, ValueError, OverflowError):
+            speed_value = None
+    if eta is None and speed_value and total_bytes:
+        eta = max(0, total_bytes - current_bytes) / speed_value
+    safe_name = escape(Path(str(filename or "archivo")).name.replace("\x00", ""))
+    total_text = format_compact_bytes(total_bytes) if total_bytes else "—"
+    return "\n".join([
+        f"<b>{safe_name or 'archivo'}</b>",
+        f"[{drive_progress_bar(percent)}] {percent:.2f}%",
+        f"┠ Processed: {format_compact_bytes(current_bytes)} of {total_text}",
+        f"┠ File: {max(1, int(file_index))}/{max(1, int(file_total))}",
+        f"┠ Status: {escape(str(status))}",
+        f"┠ ETA: {format_compact_duration(eta)}",
+        f"┠ Speed: {format_compact_bytes(speed_value or 0)}/s",
+        f"┠ Elapsed: {format_compact_duration(elapsed)}",
+    ])
+
+
 class TransferProgress:
     """Calcula velocidad reciente y ETA a partir de callbacks de bytes."""
 
