@@ -226,6 +226,9 @@ def _bot_api_send_video_cover(chat_id, file_id, cover_path, caption, duration, w
         'caption': caption,
         'parse_mode': 'HTML',
         'supports_streaming': 'true',
+        # Bot API solo toma el archivo multipart si el campo lo referencia
+        # con attach://; sin esto lo ignora en silencio y queda el thumb 320px.
+        'cover': 'attach://cover',
     }
     if duration:
         data['duration'] = str(duration)
@@ -256,7 +259,7 @@ async def _send_episode_video(client, chat_id, video_path, video_kwargs, cover, 
     caption = video_kwargs.pop('caption', '')
     if not cover:
         video_kwargs['caption'] = caption
-        return await _send_episode_video(client, chat_id, video_path, video_kwargs, cover, duration, width, height)
+        return await client.send_video(chat_id, str(video_path), **video_kwargs)
     first = await client.send_video(
         chat_id, str(video_path), disable_notification=True, **video_kwargs
     )

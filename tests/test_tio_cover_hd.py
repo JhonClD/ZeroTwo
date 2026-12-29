@@ -80,3 +80,41 @@ def test_send_episode_video_fallback_si_bot_api_falla():
             "cover_hd.jpg", 1440, 1280, 720,
         ))
     assert events == [("edit_caption", "Ep")]
+
+
+def test_bot_api_cover_usa_attach(tmp_path, monkeypatch):
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8fake")
+    captured = {}
+
+    class FakeResponse:
+        def json(self):
+            return {"ok": True, "result": {}}
+
+    def fake_post(url, data=None, files=None, timeout=None):
+        captured["data"] = data
+        captured["files"] = list(files or {})
+        return FakeResponse()
+
+    monkeypatch.setattr(tio, "_bot_token", "TOKEN")
+    monkeypatch.setattr(tio.requests, "post", fake_post)
+    tio._bot_api_send_video_cover(42, "FILE123", str(cover), "Ep", 1440, 1280, 720)
+    # Sin attach:// Bot API ignora el archivo multipart en silencio.
+    assert captured["data"]["cover"] == "attach://cover"
+    assert captured["files"] == ["cover"]
+
+
+def test_send_episode_video_sin_cover_envia_normal():
+    events = []
+
+    class FakeClient:
+        async def send_video(self, chat_id, path, **kwargs):
+            events.append((chat_id, path, kwargs.get("caption")))
+            return "msg"
+
+    result = asyncio.run(tio._send_episode_video(
+        FakeClient(), 42, Path("ep.mp4"), {"caption": "Ep"},
+        None, 1440, 1280, 720,
+    ))
+    assert result == "msg"
+    assert events == [(42, "ep.mp4", "Ep")]
