@@ -248,15 +248,25 @@ def _bot_api_send_video_cover(chat_id, file_id, cover_path, caption, duration, w
             timeout=60,
         )
     result = response.json()
-    video_info = (result.get('result') or {}).get('video') or {}
-    logger.info(
-        '[tioanime-notify] Bot API sendVideo ok=%s cover=%s thumb=%s',
-        result.get('ok'),
-        (video_info.get('cover') or {}).get('file_size'),
-        (video_info.get('thumbnail') or video_info.get('thumb') or {}).get('file_size'),
-    )
     if not result.get('ok'):
         raise RuntimeError(f"Bot API rechazó el cover HD: {result.get('description', 'error sin detalle')}")
+    # El registro nunca debe tumbar un envío ya hecho: cover llega como
+    # lista de tamaños PhotoSize, no como dict.
+    try:
+        video_info = (result.get('result') or {}).get('video') or {}
+        cover_info = video_info.get('cover') or []
+        if isinstance(cover_info, list):
+            cover_sizes = [c.get('file_size') for c in cover_info if isinstance(c, dict)]
+        else:
+            cover_sizes = [cover_info.get('file_size')]
+        thumb_info = video_info.get('thumbnail') or video_info.get('thumb') or {}
+        logger.info(
+            '[tioanime-notify] Bot API sendVideo ok=True cover=%s thumb=%s',
+            cover_sizes,
+            thumb_info.get('file_size') if isinstance(thumb_info, dict) else None,
+        )
+    except Exception:
+        logger.debug('[tioanime-notify] No se pudo registrar la respuesta Bot API', exc_info=True)
     return result
 
 

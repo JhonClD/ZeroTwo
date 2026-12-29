@@ -89,7 +89,7 @@ def test_bot_api_cover_usa_attach(tmp_path, monkeypatch):
 
     class FakeResponse:
         def json(self):
-            return {"ok": True, "result": {}}
+            return {"ok": True, "result": {"video": {"cover": [{"file_size": 12345}], "thumbnail": {"file_size": 678}}}}
 
     def fake_post(url, data=None, files=None, timeout=None):
         captured["data"] = data
