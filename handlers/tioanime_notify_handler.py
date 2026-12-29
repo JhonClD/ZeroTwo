@@ -67,6 +67,7 @@ def _is_owner(user_id: int) -> bool:
     return (not OWNER_IDS) or (user_id in OWNER_IDS)
 
 _client            = None
+_bot_token         = None
 _loop              = None
 _active_notifiers  = {}
 _notifier_interval = {}
@@ -169,6 +170,10 @@ async def _video_meta(video_path: Path, tmp_dir: Path) -> tuple:
             logger.warning('[tioanime-notify] Metadatos inválidos en %s: %s', video_path, exc)
 
     scale = 'scale=320:-2' if width >= height else 'scale=-2:320'
+    # Cover HD para la vista previa: Telegram limita la miniatura clásica a
+    # 320px, pero el cover de Bot API se muestra en grande y nítido.
+    cover_scale = "scale='min(1280,iw)':-2" if width >= height else "scale=-2:'min(1280,ih)'"
+    cover_path = tmp_dir / 'cover_hd.jpg'
     thumb_path = tmp_dir / 'thumb.jpg'
     try:
         thumb_path.unlink(missing_ok=True)
@@ -187,7 +192,92 @@ async def _video_meta(video_path: Path, tmp_dir: Path) -> tuple:
             break
         if result.returncode != 0:
             logger.warning('[tioanime-notify] ffmpeg no generó thumbnail para %s: %s', video_path, (result.stderr or '').strip()[-500:])
-    return duration, thumb, width, height
+    cover = None
+    try:
+        cover_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    cmd = ['ffmpeg', '-y', '-v', 'error', '-ss', str(mid), '-i', str(video_path),
+           '-frames:v', '1', '-vf', cover_scale, '-q:v', '3',
+           '-f', 'image2', '-pix_fmt', 'yuvj420p', str(cover_path)]
+    result = await asyncio.to_thread(_sp.run, cmd, capture_output=True, text=True, timeout=30)
+    if result.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
+        cover = str(cover_path)
+    else:
+        logger.warning('[tioanime-notify] ffmpeg no generó cover HD para %s', video_path)
+    return duration, thumb, width, height, cover
+
+
+def _bot_api_send_video_cover(chat_id, file_id, cover_path, caption, duration, width, height):
+    """Reenvía el video por Bot API con cover HD reutilizando su file_id.
+
+    Pyrogram (MTProto) no expone el campo cover; Bot API sí. El video ya
+    está en servidores de Telegram, así que no se vuelven a subir sus bytes.
+    """
+    token = _bot_token
+    if not token:
+        token_file = Path.home() / '.telegram_bot_token'
+        token = token_file.read_text(encoding='utf-8').strip() if token_file.exists() else ''
+    if not token:
+        raise RuntimeError('Sin token para Bot API')
+    data = {
+        'chat_id': str(chat_id),
+        'video': file_id,
+        'caption': caption,
+        'parse_mode': 'HTML',
+        'supports_streaming': 'true',
+    }
+    if duration:
+        data['duration'] = str(duration)
+    if width:
+        data['width'] = str(width)
+    if height:
+        data['height'] = str(height)
+    with open(cover_path, 'rb') as cover_file:
+        response = requests.post(
+            f'https://api.telegram.org/bot{token}/sendVideo',
+            data=data,
+            files={'cover': ('cover.jpg', cover_file, 'image/jpeg')},
+            timeout=60,
+        )
+    result = response.json()
+    if not result.get('ok'):
+        raise RuntimeError(f"Bot API rechazó el cover HD: {result.get('description', 'error sin detalle')}")
+    return result
+
+
+async def _send_episode_video(client, chat_id, video_path, video_kwargs, cover, duration, width, height):
+    """Sube el episodio y lo deja con vista previa (cover) en HD.
+
+    Primero sube por Pyrogram sin caption ni notificación; luego Bot API lo
+    reenvía con el cover HD y se borra la primera copia. Si Bot API falla,
+    la primera copia se queda y solo se le pone el caption final.
+    """
+    caption = video_kwargs.pop('caption', '')
+    if not cover:
+        video_kwargs['caption'] = caption
+        return await _send_episode_video(client, chat_id, video_path, video_kwargs, cover, duration, width, height)
+    first = await client.send_video(
+        chat_id, str(video_path), disable_notification=True, **video_kwargs
+    )
+    file_id = getattr(getattr(first, 'video', None), 'file_id', None)
+    if not file_id:
+        await first.edit_caption(caption, parse_mode=enums.ParseMode.HTML)
+        return first
+    try:
+        await asyncio.to_thread(
+            _bot_api_send_video_cover, chat_id, file_id, cover, caption, duration, width, height
+        )
+    except Exception as error:
+        logger.warning('[tioanime-notify] Cover HD falló, queda miniatura clásica: %s', error)
+        await first.edit_caption(caption, parse_mode=enums.ParseMode.HTML)
+        return first
+    try:
+        await first.delete()
+    except Exception as error:
+        logger.warning('[tioanime-notify] No se pudo borrar la copia sin cover: %s', error)
+    return first
+
 
 def _format_mib(value: int | float | None, decimals: int = 1) -> str:
     return f"{max(0.0, float(value or 0)) / (1024 ** 2):.{decimals}f} MiB"
@@ -886,7 +976,7 @@ async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
         logger.info(f"[tioanime-notify] Descarga completa: {file_name} ({size_mb:.1f} MB) — subiendo a Telegram...")
         video_exts = {'.mp4', '.mkv', '.avi', '.mov', '.webm'}
         if video_path.suffix.lower() in video_exts:
-            duration, thumb, width, height = await _video_meta(video_path, tmp_dir)
+            duration, thumb, width, height, cover = await _video_meta(video_path, tmp_dir)
             quality = _format_quality(height)
             upload_meter = TransferProgress()
             last_upload_update = [0.0]
@@ -1132,11 +1222,12 @@ def restaurar_notificadores(client) -> None:
         if chat_id not in _active_notifiers:
             iniciar_notificador(chat_id, client, cfg.get('intervalMin', CHECK_INTERVAL_DEFAULT))
 
-def register(app, work_dir: Path):
+def register(app, work_dir: Path, bot_token: str | None = None):
     """Registra los comandos tio*/lat* en el bot. work_dir es el mismo Path que
     usan otros handlers de Zero Two (ver main.py)."""
-    global SEEN_FILE, STATE_FILE, _client, _loop
+    global SEEN_FILE, STATE_FILE, _client, _loop, _bot_token
     _client = app
+    _bot_token = bot_token
     _loop = getattr(app, 'loop', None)
 
     db_dir = Path(work_dir) / 'database'

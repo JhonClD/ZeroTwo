@@ -207,7 +207,7 @@ drive_handler.register(
     sync_dir=SYNC_DIR,
 )
 enhance_handler.register(app, user_states, WORK_DIR)
-tioanime_notify_handler.register(app, WORK_DIR)
+tioanime_notify_handler.register(app, WORK_DIR, BOT_TOKEN)
 animeav1_notify_handler.register(app, WORK_DIR)
 animedbs_notify_handler.register(app, WORK_DIR)
 monoschinos_notify_handler.register(app, WORK_DIR)
