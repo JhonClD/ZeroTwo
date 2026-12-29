@@ -172,7 +172,11 @@ async def _video_meta(video_path: Path, tmp_dir: Path) -> tuple:
     scale = 'scale=320:-2' if width >= height else 'scale=-2:320'
     # Cover HD para la vista previa: Telegram limita la miniatura clásica a
     # 320px, pero el cover de Bot API se muestra en grande y nítido.
-    cover_scale = "scale='min(1280,iw)':-2" if width >= height else "scale=-2:'min(1280,ih)'"
+    # 1920 con lanczos + enfoque: Telegram reescala el cover al mostrarlo y
+    # un frame 720p tal cual se ve blando en pantallas grandes.
+    cover_scale = ("scale=1920:-2:flags=lanczos,unsharp=5:5:0.8:5:5:0.0"
+                   if width >= height else
+                   "scale=-2:1920:flags=lanczos,unsharp=5:5:0.8:5:5:0.0")
     cover_path = tmp_dir / 'cover_hd.jpg'
     thumb_path = tmp_dir / 'thumb.jpg'
     try:
@@ -198,7 +202,7 @@ async def _video_meta(video_path: Path, tmp_dir: Path) -> tuple:
     except OSError:
         pass
     cmd = ['ffmpeg', '-y', '-v', 'error', '-ss', str(mid), '-i', str(video_path),
-           '-frames:v', '1', '-vf', cover_scale, '-q:v', '3',
+           '-frames:v', '1', '-vf', cover_scale, '-q:v', '2',
            '-f', 'image2', '-pix_fmt', 'yuvj420p', str(cover_path)]
     result = await asyncio.to_thread(_sp.run, cmd, capture_output=True, text=True, timeout=30)
     if result.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
@@ -244,6 +248,13 @@ def _bot_api_send_video_cover(chat_id, file_id, cover_path, caption, duration, w
             timeout=60,
         )
     result = response.json()
+    video_info = (result.get('result') or {}).get('video') or {}
+    logger.info(
+        '[tioanime-notify] Bot API sendVideo ok=%s cover=%s thumb=%s',
+        result.get('ok'),
+        (video_info.get('cover') or {}).get('file_size'),
+        (video_info.get('thumbnail') or video_info.get('thumb') or {}).get('file_size'),
+    )
     if not result.get('ok'):
         raise RuntimeError(f"Bot API rechazó el cover HD: {result.get('description', 'error sin detalle')}")
     return result

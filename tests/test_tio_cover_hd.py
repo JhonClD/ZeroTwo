@@ -27,7 +27,7 @@ def test_video_meta_genera_cover_hd(tmp_path):
          "-show_entries", "stream=width,height", "-of", "csv=p=0", cover],
         text=True,
     ).strip()
-    assert probe == "1280,720"
+    assert probe == "1920,1080"
 
 
 def test_send_episode_video_reenvia_con_cover_y_borra_primera():
