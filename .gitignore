@@ -6,6 +6,8 @@ __pycache__/
 
 # Secretos y sesiones
 .telegram_bot_token
+.telegram_api_id
+.telegram_api_hash
 downloaders/drive_credentials.json
 downloaders/drive_token.json
 *.session

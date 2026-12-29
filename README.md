@@ -508,7 +508,7 @@ ZeroTwo/
 
 El token del bot se guarda fuera del repositorio, en `~/.telegram_bot_token`. Las credenciales OAuth de Google Drive (`downloaders/drive_credentials.json` y `downloaders/drive_token.json`) están excluidas de Git y nunca deben compartirse. Tampoco publiques archivos `.session`, registros ni enlaces privados.
 
-**Importante:** `main.py` contiene actualmente valores de `API_ID` y `API_HASH` escritos directamente en el código. Al ser un repositorio público, son visibles; si vas a desplegar tu propia instancia, configura credenciales propias de forma segura y evita subirlas al repositorio. Revisa con Telegram si debes regenerar valores que te pertenezcan.
+**Importante:** el `API_ID` y el `API_HASH` de Telegram se leen fuera del repositorio, de las variables de entorno `TELEGRAM_API_ID` y `TELEGRAM_API_HASH` o de los archivos privados `~/.telegram_api_id` y `~/.telegram_api_hash` (con `chmod 600`). Nunca escribas valores reales en el código ni los subas a GitHub.
 
 Los archivos de trabajo se guardan en `telegram_bot_files/` y `telegram_downloads/`; los registros se escriben en `bot.log`. Esos directorios y archivos están excluidos del control de versiones mediante `.gitignore`.
 

@@ -84,9 +84,27 @@ def print_status(label, value, ok=True):
     logger.info("  %s %-16s %s", icon, label, value)
 
 
-# Configuración del bot
-API_ID = 0
-API_HASH = "***REMOVED***"
+# Configuración del bot: credenciales de Telegram fuera del repositorio.
+# Se leen de variables de entorno o de archivos privados en el HOME,
+# igual que el token del bot. Nunca escribas valores reales aquí.
+def _leer_credencial(nombre_env, nombre_archivo):
+    valor = os.getenv(nombre_env, "").strip()
+    if valor:
+        return valor
+    archivo = Path.home() / nombre_archivo
+    if archivo.exists():
+        return archivo.read_text(encoding="utf-8").strip()
+    return ""
+
+
+_api_id_raw = _leer_credencial("TELEGRAM_API_ID", ".telegram_api_id")
+API_HASH = _leer_credencial("TELEGRAM_API_HASH", ".telegram_api_hash")
+if not _api_id_raw.isdigit() or not API_HASH:
+    logger.error("Faltan TELEGRAM_API_ID / TELEGRAM_API_HASH")
+    logger.error("Defínelas como variables de entorno o crea los archivos")
+    logger.error("~/.telegram_api_id y ~/.telegram_api_hash (chmod 600)")
+    raise SystemExit(1)
+API_ID = int(_api_id_raw)
 
 # Leer token del bot
 token_file = Path.home() / ".telegram_bot_token"
