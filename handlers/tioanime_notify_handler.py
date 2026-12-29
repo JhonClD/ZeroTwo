@@ -1032,7 +1032,10 @@ async def enviar_episodio(chat_id: int, ep: dict, client) -> None:
                 video_kwargs['width'] = width
             if height > 0:
                 video_kwargs['height'] = height
-            await client.send_video(chat_id, str(video_path), **video_kwargs)
+            await _send_episode_video(
+                client, chat_id, video_path, video_kwargs,
+                cover, duration, width, height,
+            )
         else:
             quality = _format_quality(0)
             upload_meter = TransferProgress()
