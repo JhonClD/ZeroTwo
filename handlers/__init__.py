@@ -27,6 +27,7 @@ from . import (
     video_cover_handler,
     unrar_handler,
     video_processing_handler,
+    channel_post_handler,
 )
 
 __all__ = [
@@ -54,4 +55,5 @@ __all__ = [
     'video_cover_handler',
     'unrar_handler',
     'video_processing_handler',
+    'channel_post_handler',
 ]
