@@ -95,6 +95,8 @@ USAGE = (
 
 
 def register(app):
+    # Debe registrarse ANTES que url_handler (ver main.py): el mensaje lleva
+    # URLs de botón y url_handler lo capturaría como «URL ignorada».
     @app.on_message(filters.command(["postbtn", "publicar", "btnpost"]))
     async def postbtn_command(client, message: Message):
         if not _is_owner(message):
